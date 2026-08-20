@@ -10,7 +10,6 @@
     --panel: #161b22;
     --snake-head: #7ee787;
     --snake-body: #3fb950;
-    --food: #f85149;
     --text: #e6edf3;
     --muted: #8b949e;
     --line: #262d38;
@@ -64,6 +63,8 @@
     box-shadow: 0 12px 40px rgba(0,0,0,.45);
   }
   canvas { display: block; width: 100%; height: 100%; }
+  #stage.spin canvas { cursor: grab; }
+  #stage.dragging canvas { cursor: grabbing; }
   #overlay {
     position: absolute;
     inset: 0;
@@ -125,7 +126,8 @@
     border-color: var(--snake-body);
     color: var(--snake-head);
   }
-  #speeds { display: flex; gap: 6px; margin-left: auto; opacity: .35; pointer-events: none; transition: opacity .15s; }
+  #modes, #speeds { display: flex; gap: 6px; }
+  #speeds { margin-left: auto; opacity: .35; pointer-events: none; transition: opacity .15s; }
   #speeds.live { opacity: 1; pointer-events: auto; }
   #stats {
     display: flex;
@@ -158,6 +160,10 @@
   </div>
 
   <div id="controls">
+    <div id="modes">
+      <button data-mode="2d">2D</button>
+      <button data-mode="3d">3D</button>
+    </div>
     <button id="btn-auto">Autopilot: off</button>
     <div id="speeds">
       <button data-speed="watch">Watch</button>
@@ -172,160 +178,158 @@
 
 <script>
 (() => {
+'use strict';
+
+/* =====================================================================
+   Shared state
+   ===================================================================== */
+const SPEEDS = {watch: 55, fast: 7, turbo: 1.2, max: 0};   // ms per step; 0 = burst
+const BURST_BUDGET_MS = 10;
+const BASE_MS = 130, MIN_MS = 60, SPEEDUP = 2.2;           // manual 2D speed ramp
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const stage = document.getElementById('stage');
+const scoreEl = document.getElementById('score');
+const bestEl = document.getElementById('best');
+const overlay = document.getElementById('overlay');
+const ovTitle = document.getElementById('ov-title');
+const ovBody = document.getElementById('ov-body');
+const ovBtn = document.getElementById('ov-btn');
+const autoBtn = document.getElementById('btn-auto');
+const speedsEl = document.getElementById('speeds');
+const modesEl = document.getElementById('modes');
+const statL = document.getElementById('stat-l');
+const statR = document.getElementById('stat-r');
+
+const HELP2 =
+  '<kbd>&larr;</kbd> <kbd>&uarr;</kbd> <kbd>&darr;</kbd> <kbd>&rarr;</kbd> or <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to steer &middot; <kbd>Space</kbd> pauses<br>' +
+  '<kbd>A</kbd> hands over to the autopilot &middot; <kbd>1</kbd>&ndash;<kbd>4</kbd> set its speed';
+const HELP3 =
+  'the camera follows the game &middot; drag to take it over, double-click to give it back<br>' +
+  'scroll to zoom &middot; <kbd>1</kbd>&ndash;<kbd>4</kbd> set the speed<br>' +
+  '<kbd>&larr;</kbd><kbd>&uarr;</kbd><kbd>&darr;</kbd><kbd>&rarr;</kbd> steer relative to the camera &middot; <kbd>Q</kbd> / <kbd>E</kbd> toward / away<br>' +
+  'steering takes over from the autopilot &middot; <kbd>A</kbd> hands it back';
+
+let mode = '2d', B = null;
+let state = 'idle', auto = false, speed = 'fast';
+let acc = 0, last = 0, camLast = 0;
+let viewW = 600, viewH = 600, cell = 25;
+
+const best = {'2d': 0, '3d': 0};
+for (const m of ['2d', '3d']) {
+  try { best[m] = parseInt(localStorage.getItem('snake.best.' + m) || '0', 10) || 0; }
+  catch (e) { best[m] = 0; }
+}
+
+const cam = {yaw: 0.72, pitch: -0.45, basePitch: -0.45, dist: 26, cine: true, pulse: 0, lastScore: 0,
+             aim: {x: 0, y: 0, z: 0}};
+
+/* =====================================================================
+   2D board — 24x24
+   ===================================================================== */
+function board2d() {
   const COLS = 24, ROWS = 24, N = COLS * ROWS;
-  const MAX_SCORE = N - 3;                  // spawn length is 3
-  const BASE_MS = 130, MIN_MS = 60, SPEEDUP = 2.2;
-  // ms per step; 0 = burst. A full 41k-move win takes ~40min / ~5min / ~55s / a blink.
-  const SPEEDS = {watch: 55, fast: 7, turbo: 1.2, max: 0};
-  const BURST_BUDGET_MS = 10;
+  const ix = (x, y) => y * COLS + x;
+  const rel = (a, b) => (b - a + N) % N;
+  const DIRS = [{x: 1, y: 0}, {x: -1, y: 0}, {x: 0, y: 1}, {x: 0, y: -1}];
 
-  const idx = (x, y) => y * COLS + x;
-  const rel = (a, b) => (b - a + N) % N;    // steps forward from a to b around the cycle
-
-  /* ---------------------------------------------------------------------
-     Hamiltonian cycle: one closed tour visiting all 576 cells exactly once.
-     Column 0 is the return lane; rows zig-zag through columns 1..COLS-1.
-     Needs an even ROWS so the final row ends beside the return lane.
-     --------------------------------------------------------------------- */
-  const cyc = new Int32Array(N);            // cell -> position on the tour
-  (() => {
-    const order = [idx(0, 0)];
+  // Hamiltonian cycle: column 0 is the return lane, rows zig-zag through the rest.
+  // Needs an even ROWS so the last row ends beside the return lane.
+  const cyc = new Int32Array(N);
+  {
+    const order = [ix(0, 0)];
     for (let y = 0; y < ROWS; y++) {
-      if (y % 2 === 0) for (let x = 1; x < COLS; x++) order.push(idx(x, y));
-      else for (let x = COLS - 1; x >= 1; x--) order.push(idx(x, y));
+      if (y % 2 === 0) for (let x = 1; x < COLS; x++) order.push(ix(x, y));
+      else for (let x = COLS - 1; x >= 1; x--) order.push(ix(x, y));
     }
-    for (let y = ROWS - 1; y >= 1; y--) order.push(idx(0, y));
+    for (let y = ROWS - 1; y >= 1; y--) order.push(ix(0, y));
     for (let i = 0; i < N; i++) cyc[order[i]] = i;
-  })();
-
-  const canvas = document.getElementById('game');
-  const ctx = canvas.getContext('2d');
-  const scoreEl = document.getElementById('score');
-  const bestEl = document.getElementById('best');
-  const overlay = document.getElementById('overlay');
-  const ovTitle = document.getElementById('ov-title');
-  const ovBody = document.getElementById('ov-body');
-  const ovBtn = document.getElementById('ov-btn');
-  const autoBtn = document.getElementById('btn-auto');
-  const speedsEl = document.getElementById('speeds');
-  const statL = document.getElementById('stat-l');
-  const statR = document.getElementById('stat-r');
-
-  const HELP =
-    '<kbd>&larr;</kbd> <kbd>&uarr;</kbd> <kbd>&darr;</kbd> <kbd>&rarr;</kbd> or <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to steer &middot; <kbd>Space</kbd> pauses<br>' +
-    '<kbd>A</kbd> hands over to the autopilot &middot; <kbd>1</kbd>&ndash;<kbd>4</kbd> set its speed';
-
-  let cell = 20;
-  function resize() {
-    const rect = canvas.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    cell = rect.width / COLS;
-    draw();
   }
-  window.addEventListener('resize', resize);
 
-  const occ = new Uint8Array(N);            // 1 where the snake's body is
-  const seen = new Int32Array(N);           // flood-fill scratch
+  const occ = new Uint8Array(N);
+  const seen = new Int32Array(N);
   let seenTag = 0;
 
-  let snake, dir, nextDir, food, score, best, state, acc, last;
-  let auto = false, speed = 'fast', steps = 0, align = 0;
+  const b = {
+    dims: 2, N, MAX: N - 3, COLS, ROWS,
+    snake: null, food: null, dir: null, nextDir: null,
+    align: 0, score: 0, steps: 0
+  };
 
-  try { best = parseInt(localStorage.getItem('snake.best') || '0', 10) || 0; }
-  catch (e) { best = 0; }
-  bestEl.textContent = best;
+  b.tourPos = i => cyc[i];
 
-  function reset() {
-    const cy = Math.floor(ROWS / 2);
+  b.reset = () => {
+    const cy = ROWS >> 1;
     occ.fill(0);
-    snake = [{x: 6, y: cy}, {x: 5, y: cy}, {x: 4, y: cy}];
-    for (const s of snake) occ[idx(s.x, s.y)] = 1;
-    dir = {x: 1, y: 0};
-    nextDir = dir;
-    score = 0;
-    steps = 0;
-    align = 0;                              // spawn body already runs along the tour
-    scoreEl.textContent = '0';
-    placeFood();
-  }
+    b.snake = [{x: 6, y: cy}, {x: 5, y: cy}, {x: 4, y: cy}];
+    for (const s of b.snake) occ[ix(s.x, s.y)] = 1;
+    b.dir = {x: 1, y: 0};
+    b.nextDir = b.dir;
+    b.align = 0;                      // the spawn body already runs along the tour
+    b.score = 0;
+    b.steps = 0;
+    b.placeFood();
+  };
 
-  function placeFood() {
-    let free = N - snake.length;
-    if (free <= 0) { food = null; return; }
+  b.placeFood = () => {
+    const free = N - b.snake.length;
+    if (free <= 0) { b.food = null; return; }
     let k = Math.floor(Math.random() * free);
-    for (let i = 0; i < N; i++) {
-      if (!occ[i] && k-- === 0) { food = {x: i % COLS, y: (i / COLS) | 0}; return; }
-    }
-    food = null;
-  }
+    for (let i = 0; i < N; i++)
+      if (!occ[i] && k-- === 0) { b.food = {x: i % COLS, y: (i / COLS) | 0}; return; }
+    b.food = null;
+  };
 
-  /* ---------------------------------------------------------------------
-     Autopilot.
-
-     Invariant: every move steps *forward* along the tour, so the body's tour
-     positions increase from tail to head and the whole snake lives inside the
-     arc [tail .. head]. Any cell strictly inside the gap ahead of the head is
-     therefore free, so a jump of d steps is safe for any d < gap. Following
-     the tour one cell at a time (d = 1) is always available, which is what
-     makes filling the board a certainty rather than a gamble. Shortcuts are
-     taken only while the board is over half empty, and never past the food.
-     --------------------------------------------------------------------- */
-  const DIRS4 = [{x: 1, y: 0}, {x: -1, y: 0}, {x: 0, y: 1}, {x: 0, y: -1}];
-
-  function autoDir() {
-    const head = snake[0], tail = snake[snake.length - 1];
-    const ti = idx(tail.x, tail.y);
-    const h = cyc[idx(head.x, head.y)];
+  b.autoDir = () => {
+    const head = b.snake[0], tail = b.snake[b.snake.length - 1];
+    const ti = ix(tail.x, tail.y);
+    const h = cyc[ix(head.x, head.y)];
     const gap = rel(h, cyc[ti]);
-    const empty = N - snake.length;
-    const dFood = food ? rel(h, cyc[idx(food.x, food.y)]) : 1;
+    const empty = N - b.snake.length;
+    const dFood = b.food ? rel(h, cyc[ix(b.food.x, b.food.y)]) : 1;
 
     let budget = 1;
-    if (align === 0 && empty > N / 2) budget = Math.max(1, Math.min(dFood, gap - 3));
+    if (b.align === 0 && empty > N / 2) budget = Math.max(1, Math.min(dFood, gap - 3));
 
     let pick = null, pickD = 0;
-    for (const d of DIRS4) {
+    for (const d of DIRS) {
       const nx = head.x + d.x, ny = head.y + d.y;
       if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
-      const ni = idx(nx, ny);
-      if (occ[ni] && ni !== ti) continue;   // the tail cell vacates as we enter it
+      const ni = ix(nx, ny);
+      if (occ[ni] && ni !== ti) continue;      // the tail cell vacates as we enter it
       const dd = rel(h, cyc[ni]);
       if (dd > budget) continue;
       if (dd > pickD) { pickD = dd; pick = d; }
     }
     if (pick) return pick;
 
-    // Tour order was broken by a human taking the wheel: fall back to the
-    // roomiest free neighbour and re-align over the next `length` moves.
-    align = snake.length;
+    b.align = b.snake.length;                  // tour order broken by a human at the wheel
     let bestArea = -1;
-    for (const d of DIRS4) {
+    for (const d of DIRS) {
       const nx = head.x + d.x, ny = head.y + d.y;
       if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
-      const ni = idx(nx, ny);
+      const ni = ix(nx, ny);
       if (occ[ni] && ni !== ti) continue;
-      const area = freeArea(nx, ny);
+      const area = flood(nx, ny);
       if (area > bestArea) { bestArea = area; pick = d; }
     }
-    return pick || dir;
-  }
+    return pick || b.dir;
+  };
 
-  function freeArea(sx, sy) {
+  function flood(sx, sy) {
     const tag = ++seenTag;
-    const stack = [idx(sx, sy)];
+    const stack = [ix(sx, sy)];
     seen[stack[0]] = tag;
     let n = 0;
     while (stack.length) {
       const i = stack.pop();
       n++;
       const x = i % COLS, y = (i / COLS) | 0;
-      for (const d of DIRS4) {
+      for (const d of DIRS) {
         const nx = x + d.x, ny = y + d.y;
         if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
-        const j = idx(nx, ny);
+        const j = ix(nx, ny);
         if (seen[j] === tag || occ[j]) continue;
         seen[j] = tag;
         stack.push(j);
@@ -334,289 +338,740 @@
     return n;
   }
 
-  function tickMs() {
-    if (auto) return SPEEDS[speed];
-    return Math.max(MIN_MS, BASE_MS - score * SPEEDUP);
-  }
+  b.step = () => {
+    if (auto) b.nextDir = b.autoDir();
+    b.dir = b.nextDir;
+    const head = {x: b.snake[0].x + b.dir.x, y: b.snake[0].y + b.dir.y};
+    if (head.x < 0 || head.x >= COLS || head.y < 0 || head.y >= ROWS) return 'dead';
 
-  function step() {
-    if (auto) nextDir = autoDir();
-    dir = nextDir;
-    const head = {x: snake[0].x + dir.x, y: snake[0].y + dir.y};
+    const hi = ix(head.x, head.y);
+    const growing = !!b.food && hi === ix(b.food.x, b.food.y);
+    const tail = b.snake[b.snake.length - 1], ti = ix(tail.x, tail.y);
+    if (occ[hi] && !(hi === ti && !growing)) return 'dead';
 
-    if (head.x < 0 || head.x >= COLS || head.y < 0 || head.y >= ROWS) return gameOver();
-
-    const hi = idx(head.x, head.y);
-    const growing = !!food && hi === idx(food.x, food.y);
-    const tail = snake[snake.length - 1], ti = idx(tail.x, tail.y);
-    if (occ[hi] && !(hi === ti && !growing)) return gameOver();
-
-    if (!growing) { snake.pop(); occ[ti] = 0; }   // free the tail before claiming the head
-    snake.unshift(head);
+    if (!growing) { b.snake.pop(); occ[ti] = 0; }   // free the tail before claiming the head
+    b.snake.unshift(head);
     occ[hi] = 1;
-    steps++;
-    if (align > 0) align--;
+    b.steps++;
+    if (b.align > 0) b.align--;
 
     if (growing) {
-      score++;
-      scoreEl.textContent = score;
-      if (!auto && score > best) {
-        best = score;
-        bestEl.textContent = best;
-        try { localStorage.setItem('snake.best', String(best)); } catch (e) {}
-      }
-      if (snake.length === N) return victory();
-      placeFood();
+      b.score++;
+      if (b.snake.length === N) { b.food = null; return 'won'; }
+      b.placeFood();
     }
-  }
+    return 'ok';
+  };
 
-  function draw() {
-    if (!snake) return;
+  b.draw = () => {
     const W = COLS * cell, H = ROWS * cell;
     ctx.clearRect(0, 0, W, H);
-
     for (let y = 0; y < ROWS; y++)
       for (let x = 0; x < COLS; x++) {
         ctx.fillStyle = (x + y) % 2 ? '#141922' : '#12161d';
         ctx.fillRect(x * cell, y * cell, cell + .5, cell + .5);
       }
 
-    if (food) {
+    if (b.food) {
       const pulse = 1 + 0.08 * Math.sin(performance.now() / 180);
       ctx.fillStyle = '#f85149';
       ctx.shadowColor = 'rgba(248,81,73,.6)';
       ctx.shadowBlur = cell * 0.7;
       ctx.beginPath();
-      ctx.arc((food.x + .5) * cell, (food.y + .5) * cell, cell * 0.32 * pulse, 0, Math.PI * 2);
+      ctx.arc((b.food.x + .5) * cell, (b.food.y + .5) * cell, cell * 0.32 * pulse, 0, Math.PI * 2);
       ctx.fill();
       ctx.shadowBlur = 0;
     }
 
     const pad = Math.max(0.5, cell * 0.08), r = cell * 0.28, w = cell - pad * 2;
     const rounded = typeof ctx.roundRect === 'function';
-    for (let i = snake.length - 1; i >= 0; i--) {
-      const s = snake[i];
-      const t = i / Math.max(1, snake.length - 1);
+    for (let i = b.snake.length - 1; i >= 0; i--) {
+      const s = b.snake[i];
+      const t = i / Math.max(1, b.snake.length - 1);
       ctx.fillStyle = i === 0 ? '#7ee787' : `hsl(${132 + t * 22} 48% ${47 - t * 16}%)`;
       const x = s.x * cell + pad, y = s.y * cell + pad;
       if (rounded) { ctx.beginPath(); ctx.roundRect(x, y, w, w, r); ctx.fill(); }
       else ctx.fillRect(x, y, w, w);
     }
 
-    const h = snake[0];
+    const h = b.snake[0];
     const cx = (h.x + .5) * cell, cy = (h.y + .5) * cell;
     const off = cell * 0.18, er = Math.max(1, cell * 0.075);
-    const px = dir.y === 0 ? 0 : off, py = dir.y === 0 ? off : 0;
-    const fx = dir.x * cell * 0.14, fy = dir.y * cell * 0.14;
+    const px = b.dir.y === 0 ? 0 : off, py = b.dir.y === 0 ? off : 0;
+    const fx = b.dir.x * cell * 0.14, fy = b.dir.y * cell * 0.14;
     ctx.fillStyle = '#0e1116';
     for (const sgn of [-1, 1]) {
       ctx.beginPath();
       ctx.arc(cx + sgn * px + fx, cy + sgn * py + fy, er, 0, Math.PI * 2);
       ctx.fill();
     }
-  }
-
-  function drawStats() {
-    if (auto || state === 'won') {
-      const pct = (snake.length / N * 100).toFixed(1);
-      statL.textContent = `filled ${snake.length}/${N} · ${pct}%`;
-      statR.textContent = `${steps.toLocaleString()} moves`;
-    } else {
-      statL.textContent = state === 'play' ? `length ${snake.length}` : '';
-      statR.textContent = '';
-    }
-  }
-
-  function loop(now) {
-    requestAnimationFrame(loop);
-    if (state === 'play') {
-      if (auto && speed === 'max') {
-        const until = performance.now() + BURST_BUDGET_MS;
-        do {
-          for (let i = 0; i < 250 && state === 'play'; i++) step();
-        } while (state === 'play' && performance.now() < until);
-        acc = 0;
-        last = now;
-      } else {
-        if (last === 0) last = now;
-        acc += Math.min(now - last, 250);   // no catch-up burst after the tab idles
-        last = now;
-        const ms = tickMs();
-        while (acc >= ms) { acc -= ms; step(); if (state !== 'play') break; }
-      }
-    } else {
-      last = now;
-    }
-    draw();
-    drawStats();
-  }
-
-  function showOverlay(title, bodyHTML, btn) {
-    ovTitle.textContent = title;
-    ovBody.innerHTML = bodyHTML;
-    ovBtn.textContent = btn;
-    overlay.classList.remove('hidden');
-  }
-
-  function start() {
-    reset();
-    state = 'play';
-    acc = 0;
-    last = 0;
-    overlay.classList.add('hidden');
-  }
-
-  function pause() {
-    if (state !== 'play') return;
-    state = 'paused';
-    showOverlay('Paused', HELP, 'Resume');
-  }
-
-  function resume() {
-    if (state !== 'paused') return;
-    state = 'play';
-    last = 0;
-    overlay.classList.add('hidden');
-  }
-
-  function gameOver() {
-    state = 'over';
-    const line = !auto && score === best && score > 0
-      ? `New best: <b style="color:var(--snake-head)">${score}</b><br>`
-      : `Score <b style="color:var(--text)">${score}</b> &middot; best ${best}<br>`;
-    showOverlay('Game Over', line + HELP, 'Play again');
-  }
-
-  function victory() {
-    state = 'won';
-    showOverlay('Perfect',
-      `Every square filled &mdash; <b style="color:var(--snake-head)">${score}</b> / ${MAX_SCORE}<br>` +
-      `${steps.toLocaleString()} moves &middot; nothing left to eat<br>` + HELP,
-      'Play again');
-  }
-
-  const DIRS = {
-    ArrowUp: {x: 0, y: -1}, ArrowDown: {x: 0, y: 1},
-    ArrowLeft: {x: -1, y: 0}, ArrowRight: {x: 1, y: 0},
-    w: {x: 0, y: -1}, s: {x: 0, y: 1}, a: {x: -1, y: 0}, d: {x: 1, y: 0}
   };
 
-  function turn(nd) {
-    if (state !== 'play') return;
-    if (nd.x === -dir.x && nd.y === -dir.y) return;   // no 180s
-    nextDir = nd;
-  }
+  return b;
+}
 
-  function setAuto(on) {
-    auto = on;
-    autoBtn.textContent = 'Autopilot: ' + (on ? 'on' : 'off');
-    autoBtn.classList.toggle('on', on);
-    speedsEl.classList.toggle('live', on);
-    if (on && snake) align = aligned() ? 0 : snake.length;
-  }
+/* =====================================================================
+   3D board — 8x8x8, watch mode
+   ===================================================================== */
+function board3d() {
+  const S = 8, N = S * S * S;
+  const ix = (x, y, z) => (z * S + y) * S + x;
+  const rel = (a, b) => (b - a + N) % N;
+  const DIRS = [
+    {x: 1, y: 0, z: 0}, {x: -1, y: 0, z: 0},
+    {x: 0, y: 1, z: 0}, {x: 0, y: -1, z: 0},
+    {x: 0, y: 0, z: 1}, {x: 0, y: 0, z: -1}
+  ];
 
-  // does the body still run forward along the tour (tail -> head)?
-  function aligned() {
-    const t = cyc[idx(snake[snake.length - 1].x, snake[snake.length - 1].y)];
-    let prev = -1;
-    for (let i = snake.length - 1; i >= 0; i--) {
-      const d = rel(t, cyc[idx(snake[i].x, snake[i].y)]);
-      if (d <= prev) return false;
-      prev = d;
+  /* Hamiltonian cycle over the cube. Take the flat SxS tour, treat each of its
+     cells as a vertical column, then run up the first column, across to the
+     second, down it, across, up... Column i is traversed upward when i is even,
+     so consecutive columns always meet at the same height. S*S = 64 is even, so
+     the last column ends at z=0 beside the first — the tour closes. */
+  const tour = [];
+  const cyc = new Int32Array(N);
+  {
+    const base = [[0, 0]];
+    for (let y = 0; y < S; y++) {
+      if (y % 2 === 0) for (let x = 1; x < S; x++) base.push([x, y]);
+      else for (let x = S - 1; x >= 1; x--) base.push([x, y]);
     }
-    return true;
+    for (let y = S - 1; y >= 1; y--) base.push([0, y]);
+    for (let i = 0; i < base.length; i++) {
+      const bx = base[i][0], by = base[i][1];
+      if (i % 2 === 0) for (let z = 0; z < S; z++) tour.push(ix(bx, by, z));
+      else for (let z = S - 1; z >= 0; z--) tour.push(ix(bx, by, z));
+    }
+    for (let i = 0; i < N; i++) cyc[tour[i]] = i;
+  }
+  const cellOf = i => ({x: i % S, y: ((i / S) | 0) % S, z: (i / (S * S)) | 0});
+
+  const occ = new Uint8Array(N);
+  const seen = new Int32Array(N);
+  let seenTag = 0;
+
+  const b = {
+    dims: 3, N, MAX: N - 3, S, tour,
+    snake: null, food: null, dir: null, nextDir: null,
+    align: 0, score: 0, steps: 0
+  };
+
+  b.tourPos = i => cyc[i];
+
+  b.reset = () => {
+    occ.fill(0);
+    b.snake = [cellOf(tour[2]), cellOf(tour[1]), cellOf(tour[0])];
+    for (const s of b.snake) occ[ix(s.x, s.y, s.z)] = 1;
+    const h = b.snake[0], n = b.snake[1];
+    b.dir = {x: h.x - n.x, y: h.y - n.y, z: h.z - n.z};
+    b.nextDir = b.dir;
+    b.align = 0;
+    b.score = 0;
+    b.steps = 0;
+    b.placeFood();
+  };
+
+  b.placeFood = () => {
+    const free = N - b.snake.length;
+    if (free <= 0) { b.food = null; return; }
+    let k = Math.floor(Math.random() * free);
+    for (let i = 0; i < N; i++)
+      if (!occ[i] && k-- === 0) { b.food = cellOf(i); return; }
+    b.food = null;
+  };
+
+  const inside = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < S && y < S && z < S;
+
+  b.autoDir = () => {
+    const head = b.snake[0], tail = b.snake[b.snake.length - 1];
+    const ti = ix(tail.x, tail.y, tail.z);
+    const h = cyc[ix(head.x, head.y, head.z)];
+    const gap = rel(h, cyc[ti]);
+    const empty = N - b.snake.length;
+    const dFood = b.food ? rel(h, cyc[ix(b.food.x, b.food.y, b.food.z)]) : 1;
+
+    let budget = 1;
+    if (b.align === 0 && empty > N / 2) budget = Math.max(1, Math.min(dFood, gap - 3));
+
+    let pick = null, pickD = 0;
+    for (const d of DIRS) {
+      const nx = head.x + d.x, ny = head.y + d.y, nz = head.z + d.z;
+      if (!inside(nx, ny, nz)) continue;
+      const ni = ix(nx, ny, nz);
+      if (occ[ni] && ni !== ti) continue;
+      const dd = rel(h, cyc[ni]);
+      if (dd > budget) continue;
+      if (dd > pickD) { pickD = dd; pick = d; }
+    }
+    if (pick) return pick;
+
+    b.align = b.snake.length;
+    let bestArea = -1;
+    for (const d of DIRS) {
+      const nx = head.x + d.x, ny = head.y + d.y, nz = head.z + d.z;
+      if (!inside(nx, ny, nz)) continue;
+      const ni = ix(nx, ny, nz);
+      if (occ[ni] && ni !== ti) continue;
+      const area = flood(nx, ny, nz);
+      if (area > bestArea) { bestArea = area; pick = d; }
+    }
+    return pick || b.dir;
+  };
+
+  function flood(sx, sy, sz) {
+    const tag = ++seenTag;
+    const stack = [ix(sx, sy, sz)];
+    seen[stack[0]] = tag;
+    let n = 0;
+    while (stack.length) {
+      const i = stack.pop();
+      n++;
+      const c = cellOf(i);
+      for (const d of DIRS) {
+        const nx = c.x + d.x, ny = c.y + d.y, nz = c.z + d.z;
+        if (!inside(nx, ny, nz)) continue;
+        const j = ix(nx, ny, nz);
+        if (seen[j] === tag || occ[j]) continue;
+        seen[j] = tag;
+        stack.push(j);
+      }
+    }
+    return n;
   }
 
-  function setSpeed(s) {
-    speed = s;
-    for (const b of speedsEl.children) b.classList.toggle('on', b.dataset.speed === s);
-    acc = 0;
-    last = 0;
+  b.step = () => {
+    if (auto) b.nextDir = b.autoDir();
+    b.dir = b.nextDir;
+    const head = {x: b.snake[0].x + b.dir.x, y: b.snake[0].y + b.dir.y, z: b.snake[0].z + b.dir.z};
+    if (!inside(head.x, head.y, head.z)) return 'dead';
+
+    const hi = ix(head.x, head.y, head.z);
+    const growing = !!b.food && hi === ix(b.food.x, b.food.y, b.food.z);
+    const tail = b.snake[b.snake.length - 1], ti = ix(tail.x, tail.y, tail.z);
+    if (occ[hi] && !(hi === ti && !growing)) return 'dead';
+
+    if (!growing) { b.snake.pop(); occ[ti] = 0; }
+    b.snake.unshift(head);
+    occ[hi] = 1;
+    b.steps++;
+    if (b.align > 0) b.align--;
+
+    if (growing) {
+      b.score++;
+      if (b.snake.length === N) { b.food = null; return 'won'; }
+      b.placeFood();
+    }
+    return 'ok';
+  };
+
+  /* ---- renderer: depth-sorted translucent voxels ---- */
+  const CORNER = [];
+  for (let i = 0; i < 8; i++) CORNER.push([(i & 1) ? 1 : -1, (i & 2) ? 1 : -1, (i & 4) ? 1 : -1]);
+  const FACES = [[1, 3, 7, 5], [0, 2, 6, 4], [2, 3, 7, 6], [0, 1, 5, 4], [4, 5, 7, 6], [0, 1, 3, 2]];
+  const NORMALS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  const SHADE = [0.82, 0.60, 1.0, 0.42, 0.70, 0.52];   // +x -x +y -y +z -z
+  const HALF = (S - 1) / 2;
+  const VS = 0.43;                                     // half-width of a voxel
+
+  b.draw = () => {
+    const w = viewW, h = viewH;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#10151c';
+    ctx.fillRect(0, 0, w, h);
+
+    const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+    const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const f = w * 1.85, ox = w / 2, oy = h / 2;   // long lens: a cube should read as a cube
+
+    const rot = (x, y, z) => {
+      const x1 = x * cy + z * sy, y1 = y, z1 = -x * sy + z * cy;
+      return [x1, y1 * cp - z1 * sp, y1 * sp + z1 * cp];
+    };
+    const px = (X, Y, Z) => {
+      const d = Z + cam.dist, s = f / (d > 0.2 ? d : 0.2);
+      return [ox + X * s, oy - Y * s];
+    };
+
+    // the same three faces are toward the camera for every axis-aligned voxel
+    const vis = NORMALS.map(n => rot(n[0], n[1], n[2])[2] < 0);
+    const corner = CORNER.map(c => rot(c[0] * VS, c[1] * VS, c[2] * VS));
+
+    // cage
+    const E = HALF + 0.5;
+    ctx.strokeStyle = 'rgba(126,231,135,.22)';
+    ctx.lineWidth = 1;
+    for (let a = 0; a < 3; a++) {
+      for (let i = 0; i < 4; i++) {
+        const u = (i & 1) ? E : -E, v = (i & 2) ? E : -E;
+        const p = [], q = [];
+        p[a] = -E; q[a] = E;
+        p[(a + 1) % 3] = u; q[(a + 1) % 3] = u;
+        p[(a + 2) % 3] = v; q[(a + 2) % 3] = v;
+        const A = px(...rot(p[0], p[1], p[2])), C = px(...rot(q[0], q[1], q[2]));
+        ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(C[0], C[1]); ctx.stroke();
+      }
+    }
+
+    const L = b.snake.length;
+    // thin the body out as the cube fills, so the head stays findable
+    const bodyAlpha = Math.max(0.10, 0.40 - L * 0.00048);
+
+    const cube = (X, Y, Z, hue, sat, light, alpha) => {
+      for (let k = 0; k < 6; k++) {
+        if (!vis[k]) continue;
+        const q = FACES[k], sh = SHADE[k];
+        ctx.beginPath();
+        for (let j = 0; j < 4; j++) {
+          const c = corner[q[j]];
+          const p = px(X + c[0], Y + c[1], Z + c[2]);
+          if (j) ctx.lineTo(p[0], p[1]); else ctx.moveTo(p[0], p[1]);
+        }
+        ctx.closePath();
+        ctx.fillStyle = `hsla(${hue} ${sat}% ${light * sh}% / ${alpha})`;
+        ctx.fill();
+      }
+    };
+
+    // body, far to near, so the alpha blending stacks correctly
+    const items = [];
+    for (let i = 1; i < L; i++) {
+      const s = b.snake[i];
+      const t = i / Math.max(1, L - 1);
+      const r3 = rot(s.x - HALF, s.y - HALF, s.z - HALF);
+      items.push({X: r3[0], Y: r3[1], Z: r3[2], hue: 132 + t * 24, light: 62 - t * 18});
+    }
+    items.sort((p, q) => q.Z - p.Z);
+    for (const it of items) {
+      const fog = Math.max(0.4, Math.min(1, (7 - it.Z) / 14));
+      cube(it.X, it.Y, it.Z, it.hue, 52, it.light, bodyAlpha * fog);
+    }
+
+    // head and food ride on top of the stack — in a full cube they would be buried
+    const hd = b.snake[0], hr = rot(hd.x - HALF, hd.y - HALF, hd.z - HALF);
+    cube(hr[0], hr[1], hr[2], 132, 72, 74, 0.98);
+
+    if (b.food) {
+      const fx = b.food.x - HALF, fy = b.food.y - HALF, fz = b.food.z - HALF;
+      ctx.strokeStyle = 'rgba(248,81,73,.30)';
+      for (let a = 0; a < 3; a++) {           // crosshair rails locate it in depth
+        const p = [fx, fy, fz], q = [fx, fy, fz];
+        p[a] = -E; q[a] = E;
+        const A = px(...rot(p[0], p[1], p[2])), C = px(...rot(q[0], q[1], q[2]));
+        ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(C[0], C[1]); ctx.stroke();
+      }
+      const fr = rot(fx, fy, fz);
+      const pulse = 0.86 + 0.1 * Math.sin(performance.now() / 180);
+      cube(fr[0], fr[1], fr[2], 2, 88, 64, pulse);
+    }
+  };
+
+  return b;
+}
+
+/* =====================================================================
+   Camera-relative steering: snap the screen axes onto world axes
+   ===================================================================== */
+function snapAxis(v) {
+  const ax = Math.abs(v[0]), ay = Math.abs(v[1]), az = Math.abs(v[2]);
+  if (ax >= ay && ax >= az) return {x: Math.sign(v[0]), y: 0, z: 0};
+  if (ay >= az) return {x: 0, y: Math.sign(v[1]), z: 0};
+  return {x: 0, y: 0, z: Math.sign(v[2])};
+}
+const neg = d => ({x: -d.x, y: -d.y, z: -d.z});
+
+/* Cinematic camera. While the autopilot drives, the view is steered by the game
+   itself: it swings toward the head — which also keeps the head on the near side
+   of the cube where nothing can bury it — then keeps drifting past, breathes
+   inward on each meal, and eases back as the cube fills. A human at the wheel
+   freezes it, because camera-relative steering needs a frame that holds still. */
+function driveCamera(dt, now) {
+  if (!cam.cine || !b3.snake) return;
+  if (!auto && state === 'play') return;
+
+  const half = (b3.S - 1) / 2;
+  if (auto && state === 'play') {
+    /* Aim at a slow trail of where the head has been working, not at the head.
+       At speed the head crosses the cube in under a second, so its bearing is
+       noise — no camera that moves smoothly can track it. The trail settles near
+       the middle early on (the snake is everywhere) and drifts into whichever
+       region is still being filled later, which is exactly where to look. */
+    const h = b3.snake[0], a = cam.aim;
+    const k = 1 - Math.exp(-dt / 1.4);
+    a.x += (h.x - half - a.x) * k;
+    a.y += (h.y - half - a.y) * k;
+    a.z += (h.z - half - a.z) * k;
+
+    /* Sweep one way only, at a rate the game sets: hurry around when the action
+       has moved ahead of the lens, coast when it is already in view. Reversing or
+       settling would let the camera lock onto a face, and a cube seen face-on
+       stops looking like a cube. */
+    if (b3.score > cam.lastScore) cam.pulse = Math.min(1, cam.pulse + 0.5);
+    cam.lastScore = b3.score;
+
+    const r = Math.hypot(a.x, a.y, a.z);
+    let rate = 0.10 + 0.38 * cam.pulse;             // a floor, plus a surge on every meal
+    let tPitch = -0.44;
+    if (r > 0.85) {                                 // near the middle the bearing is unstable
+      let d = Math.atan2(a.x / r, -a.z / r) - cam.yaw;
+      d = ((d + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;   // shortest way round
+      rate += 0.30 * Math.max(0, d);
+      // stay above the action, and never flatten out to eye level
+      tPitch = Math.max(-1.05, Math.min(-0.28, -0.34 - 0.55 * Math.asin(Math.max(-1, Math.min(1, a.y / r)))));
+    }
+    cam.yaw += rate * dt;
+    cam.basePitch += (tPitch - cam.basePitch) * 0.6 * dt;
+  } else {
+    cam.yaw += 0.07 * dt;                           // finished or paused: a slow turn around it
+    cam.basePitch += (-0.44 - cam.basePitch) * 0.6 * dt;
   }
 
-  window.addEventListener('keydown', e => {
-    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  cam.pulse *= Math.exp(-2.6 * dt);
+  cam.pitch = Math.max(-1.25, Math.min(-0.18, cam.basePitch + 0.15 * Math.sin(now * 0.00027)));
+  const want = 25 + 7 * (b3.snake.length / b3.N) - 2.2 * cam.pulse;
+  cam.dist += (want - cam.dist) * Math.min(1, 1.6 * dt);
+}
 
-    if (k === 'a' && (e.altKey || e.metaKey || e.ctrlKey)) return;
+function camDirs() {
+  const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  return {
+    right: snapAxis([cy, 0, sy]),                 // world vector drawn to screen-right
+    up:    snapAxis([sy * sp, cp, -cy * sp]),
+    near:  snapAxis([sy * cp, -sp, -cy * cp])     // out of the screen, toward the viewer
+  };
+}
 
-    // 'a' is both "steer left" and "autopilot" — autopilot wins unless you are already driving
-    if (k === 'a' && (auto || state !== 'play')) {
-      e.preventDefault();
-      setAuto(!auto);
-      if (auto && state !== 'play') start();
-      return;
+/* =====================================================================
+   Boards, loop, UI
+   ===================================================================== */
+const b2 = board2d(), b3 = board3d();
+B = b2;
+
+function resize() {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  viewW = rect.width;
+  viewH = rect.height;
+  cell = rect.width / b2.COLS;
+  B.draw();
+}
+window.addEventListener('resize', resize);
+
+function tickMs() {
+  if (auto) return SPEEDS[speed];
+  return Math.max(MIN_MS, BASE_MS - B.score * SPEEDUP);
+}
+
+function stepOnce() {
+  const r = B.step();
+  if (r === 'dead') gameOver();
+  else if (r === 'won') victory();
+  else return;
+}
+
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (state === 'play') {
+    if (auto && speed === 'max') {
+      const until = performance.now() + BURST_BUDGET_MS;
+      do {
+        for (let i = 0; i < 250 && state === 'play'; i++) stepOnce();
+      } while (state === 'play' && performance.now() < until);
+      acc = 0;
+      last = now;
+    } else {
+      if (last === 0) last = now;
+      acc += Math.min(now - last, 250);      // no catch-up burst after the tab idles
+      last = now;
+      const ms = tickMs();
+      while (acc >= ms) { acc -= ms; stepOnce(); if (state !== 'play') break; }
     }
+  } else {
+    last = now;
+  }
+  if (mode === '3d') driveCamera(Math.min(0.05, (now - camLast) / 1000) || 0, now);
+  camLast = now;
+  B.draw();
+  paintStats();
+}
 
-    if (DIRS[k]) {
-      e.preventDefault();
-      if (auto) setAuto(false);             // taking the wheel back
-      if (state === 'idle' || state === 'over' || state === 'won') start();
-      else if (state === 'paused') resume();
-      turn(DIRS[k]);
-      return;
-    }
+function paintStats() {
+  scoreEl.textContent = B.score;
+  bestEl.textContent = best[mode];
+  if (mode === '3d' || auto || state === 'won') {
+    const pct = (B.snake.length / B.N * 100).toFixed(1);
+    statL.textContent = `filled ${B.snake.length}/${B.N} · ${pct}%`;
+    statR.textContent = `${B.steps.toLocaleString()} moves`;
+  } else {
+    statL.textContent = state === 'play' ? `length ${B.snake.length}` : '';
+    statR.textContent = '';
+  }
+}
 
-    if (k === ' ' || k === 'Escape' || k === 'p') {
-      e.preventDefault();
-      if (state === 'play') pause();
-      else if (state === 'paused') resume();
-      else start();
-    } else if (k === 'Enter') {
-      e.preventDefault();
-      if (state !== 'play') (state === 'paused' ? resume() : start());
-    } else if (k === '1') setSpeed('watch');
-    else if (k === '2') setSpeed('fast');
-    else if (k === '3') setSpeed('turbo');
-    else if (k === '4') setSpeed('max');
-  });
+const help = () => (mode === '3d' ? HELP3 : HELP2);
 
-  ovBtn.addEventListener('click', () => { state === 'paused' ? resume() : start(); });
+function showOverlay(title, bodyHTML, btn) {
+  ovTitle.textContent = title;
+  ovBody.innerHTML = bodyHTML;
+  ovBtn.textContent = btn;
+  overlay.classList.remove('hidden');
+}
 
-  autoBtn.addEventListener('click', () => {
+function start() {
+  B.reset();
+  cam.pulse = 0;
+  cam.lastScore = 0;
+  cam.aim.x = cam.aim.y = cam.aim.z = 0;
+  state = 'play';
+  acc = 0;
+  last = 0;
+  overlay.classList.add('hidden');
+}
+
+function pause() {
+  if (state !== 'play') return;
+  state = 'paused';
+  showOverlay('Paused', help(), 'Resume');
+}
+
+function resume() {
+  if (state !== 'paused') return;
+  state = 'play';
+  last = 0;
+  overlay.classList.add('hidden');
+}
+
+function bankBest() {
+  if (auto || B.score <= best[mode]) return false;
+  best[mode] = B.score;
+  try { localStorage.setItem('snake.best.' + mode, String(B.score)); } catch (e) {}
+  return true;
+}
+
+function gameOver() {
+  state = 'over';
+  const fresh = bankBest();
+  const line = fresh
+    ? `New best: <b style="color:var(--snake-head)">${B.score}</b><br>`
+    : `Score <b style="color:var(--text)">${B.score}</b> &middot; best ${best[mode]}<br>`;
+  showOverlay('Game Over', line + help(), 'Play again');
+}
+
+function victory() {
+  state = 'won';
+  bankBest();
+  showOverlay('Perfect',
+    `Every cell filled &mdash; <b style="color:var(--snake-head)">${B.score}</b> / ${B.MAX}<br>` +
+    `${B.steps.toLocaleString()} moves &middot; nothing left to eat<br>` + help(),
+    'Play again');
+}
+
+/* ---- input ---- */
+const DIRS2 = {
+  ArrowUp: {x: 0, y: -1}, ArrowDown: {x: 0, y: 1},
+  ArrowLeft: {x: -1, y: 0}, ArrowRight: {x: 1, y: 0},
+  w: {x: 0, y: -1}, s: {x: 0, y: 1}, a: {x: -1, y: 0}, d: {x: 1, y: 0}
+};
+
+function steer(k) {
+  if (mode === '2d') return DIRS2[k] || null;
+  const c = camDirs();
+  switch (k) {
+    case 'ArrowUp': case 'w': return c.up;
+    case 'ArrowDown': case 's': return neg(c.up);
+    case 'ArrowLeft': case 'a': return neg(c.right);
+    case 'ArrowRight': case 'd': return c.right;
+    case 'q': return c.near;
+    case 'e': return neg(c.near);
+    default: return null;
+  }
+}
+
+function turn(nd) {
+  if (state !== 'play' || !nd) return;
+  const d = B.dir;
+  if (nd.x === -d.x && nd.y === -d.y && (nd.z || 0) === -(d.z || 0)) return;   // no 180s
+  B.nextDir = nd;
+}
+
+function setAuto(on) {
+  auto = on;
+  autoBtn.textContent = 'Autopilot: ' + (on ? 'on' : 'off');
+  autoBtn.classList.toggle('on', on);
+  speedsEl.classList.toggle('live', on);
+  if (on && B.snake) B.align = aligned() ? 0 : B.snake.length;
+}
+
+// does the body still run forward along the tour (tail -> head)?
+function aligned() {
+  const s = B.snake;
+  const pos = c => B.tourPos(B.dims === 3
+    ? (c.z * B.S + c.y) * B.S + c.x
+    : c.y * B.COLS + c.x);
+  const t = pos(s[s.length - 1]);
+  let prev = -1;
+  for (let i = s.length - 1; i >= 0; i--) {
+    const d = (pos(s[i]) - t + B.N) % B.N;
+    if (d <= prev) return false;
+    prev = d;
+  }
+  return true;
+}
+
+function setSpeed(sp) {
+  speed = sp;
+  for (const b of speedsEl.children) b.classList.toggle('on', b.dataset.speed === sp);
+  acc = 0;
+  last = 0;
+}
+
+function setMode(m) {
+  if (m === mode && B) return;
+  mode = m;
+  B = m === '3d' ? b3 : b2;
+  for (const b of modesEl.children) b.classList.toggle('on', b.dataset.mode === m);
+  stage.classList.toggle('spin', m === '3d');
+  ovBody.innerHTML = help();
+  if (m === '3d') {
+    cam.cine = true;
+    setAuto(true);            // 3D is a watch mode: the autopilot drives by default
+    setSpeed('fast');
+    start();
+  } else {
+    setAuto(false);
+    B.reset();
+    state = 'idle';
+    showOverlay('Ready?', help(), 'Play');
+  }
+  resize();
+}
+
+window.addEventListener('keydown', e => {
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (e.altKey || e.metaKey || e.ctrlKey) return;
+
+  // 'a' is both "steer left" and "autopilot" — autopilot wins unless you are already driving
+  if (k === 'a' && (auto || state !== 'play')) {
+    e.preventDefault();
     setAuto(!auto);
     if (auto && state !== 'play') start();
-    else if (auto && state === 'paused') resume();
-  });
+    return;
+  }
 
-  for (const b of speedsEl.children)
-    b.addEventListener('click', () => setSpeed(b.dataset.speed));
+  const nd = steer(k);
+  if (nd) {
+    e.preventDefault();
+    if (auto) setAuto(false);                 // taking the wheel back
+    if (state === 'idle' || state === 'over' || state === 'won') start();
+    else if (state === 'paused') resume();
+    turn(nd);
+    return;
+  }
 
-  // touch: swipe to steer, tap to start/pause
-  let t0 = null;
-  canvas.addEventListener('touchstart', e => {
-    const t = e.changedTouches[0];
-    t0 = {x: t.clientX, y: t.clientY};
-  }, {passive: true});
+  if (k === ' ' || k === 'Escape' || k === 'p') {
+    e.preventDefault();
+    if (state === 'play') pause();
+    else if (state === 'paused') resume();
+    else start();
+  } else if (k === 'Enter') {
+    e.preventDefault();
+    if (state !== 'play') (state === 'paused' ? resume() : start());
+  } else if (k === '1') setSpeed('watch');
+  else if (k === '2') setSpeed('fast');
+  else if (k === '3') setSpeed('turbo');
+  else if (k === '4') setSpeed('max');
+  else if (k === 'm') setMode(mode === '3d' ? '2d' : '3d');
+});
 
-  canvas.addEventListener('touchend', e => {
-    if (!t0) return;
-    const t = e.changedTouches[0];
-    const dx = t.clientX - t0.x, dy = t.clientY - t0.y;
-    t0 = null;
-    if (Math.hypot(dx, dy) < 24) {
-      if (state === 'play') pause(); else if (state === 'paused') resume(); else start();
-      return;
-    }
-    if (auto) setAuto(false);
-    if (state !== 'play') start();
-    turn(Math.abs(dx) > Math.abs(dy) ? {x: Math.sign(dx), y: 0} : {x: 0, y: Math.sign(dy)});
-  }, {passive: true});
+ovBtn.addEventListener('click', () => { state === 'paused' ? resume() : start(); });
 
-  // expose a little surface for scripted testing
-  window.__snake = {
-    start, setAuto, setSpeed,
-    get state() { return state; },
-    get score() { return score; },
-    get steps() { return steps; },
-    get length() { return snake.length; }
-  };
+autoBtn.addEventListener('click', () => {
+  setAuto(!auto);
+  if (auto && state === 'paused') resume();
+  else if (auto && state !== 'play') start();
+});
 
-  ovBody.innerHTML = HELP;
-  setSpeed('fast');
-  reset();
-  state = 'idle';
-  resize();
-  requestAnimationFrame(loop);
+for (const b of speedsEl.children) b.addEventListener('click', () => setSpeed(b.dataset.speed));
+for (const b of modesEl.children) b.addEventListener('click', () => setMode(b.dataset.mode));
+
+/* orbit + zoom (3D) */
+let drag = null;
+canvas.addEventListener('mousedown', e => {
+  if (mode !== '3d') return;
+  drag = {x: e.clientX, y: e.clientY};
+  cam.cine = false;
+  stage.classList.add('dragging');
+});
+window.addEventListener('mousemove', e => {
+  if (!drag) return;
+  cam.yaw += (e.clientX - drag.x) * 0.008;
+  cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + (e.clientY - drag.y) * 0.008));
+  drag = {x: e.clientX, y: e.clientY};
+});
+window.addEventListener('mouseup', () => { drag = null; stage.classList.remove('dragging'); });
+canvas.addEventListener('dblclick', () => { if (mode === '3d') cam.cine = !cam.cine; });
+canvas.addEventListener('wheel', e => {
+  if (mode !== '3d') return;
+  e.preventDefault();
+  cam.dist = Math.max(16, Math.min(46, cam.dist + Math.sign(e.deltaY) * 1.3));
+}, {passive: false});
+
+/* touch: orbit in 3D, swipe to steer in 2D */
+let t0 = null;
+canvas.addEventListener('touchstart', e => {
+  const t = e.changedTouches[0];
+  t0 = {x: t.clientX, y: t.clientY};
+  if (mode === '3d') cam.cine = false;
+}, {passive: true});
+
+canvas.addEventListener('touchmove', e => {
+  if (mode !== '3d' || !t0) return;
+  const t = e.changedTouches[0];
+  cam.yaw += (t.clientX - t0.x) * 0.008;
+  cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + (t.clientY - t0.y) * 0.008));
+  t0 = {x: t.clientX, y: t.clientY};
+}, {passive: true});
+
+canvas.addEventListener('touchend', e => {
+  if (!t0) return;
+  const t = e.changedTouches[0];
+  const dx = t.clientX - t0.x, dy = t.clientY - t0.y;
+  t0 = null;
+  if (mode === '3d') return;
+  if (Math.hypot(dx, dy) < 24) {
+    if (state === 'play') pause(); else if (state === 'paused') resume(); else start();
+    return;
+  }
+  if (auto) setAuto(false);
+  if (state !== 'play') start();
+  turn(Math.abs(dx) > Math.abs(dy) ? {x: Math.sign(dx), y: 0} : {x: 0, y: Math.sign(dy)});
+}, {passive: true});
+
+/* a small surface for scripted testing */
+window.__snake = {
+  start, setAuto, setSpeed, setMode,
+  get mode() { return mode; },
+  get state() { return state; },
+  get score() { return B.score; },
+  get steps() { return B.steps; },
+  get length() { return B.snake.length; },
+  get dir() { return B.dir; },
+  get head() { return B.snake[0]; },
+  get aim() { return {...cam.aim}; },
+  get nextDir() { return B.nextDir; },
+  get max() { return B.MAX; },
+  get cells() { return B.N; },
+  tour3: () => b3.tour.slice(),
+  camDirs,
+  cam
+};
+
+setSpeed('fast');
+setMode('2d');
+requestAnimationFrame(loop);
 })();
 </script>
 </body>
